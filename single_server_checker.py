@@ -5,10 +5,13 @@ import ipaddress
 import threading
 import os
 from tkinter import PhotoImage
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 
 found_servers = []  # Store found servers globally
 PORT = 6112  # Port is fixed to 6112
 scan_running = False  # Track if a scan is running
+max_workers = 255  # Number of concurrent threads
 
 # Tooltip helper
 class ToolTip:
@@ -37,7 +40,7 @@ class ToolTip:
         if tw:
             tw.destroy()
 
-def is_port_open(ip, port=PORT, timeout=0.5):
+def is_port_open(ip, port=PORT, timeout=0.1):  # Reduced timeout from 0.5 to 0.1 seconds
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -49,6 +52,9 @@ def is_port_open(ip, port=PORT, timeout=0.5):
 def check_server():
     ip = ip_entry.get().strip()
     port = PORT
+    result_label.config(text="Checking...", foreground="#1976d2")
+    root.update()
+    
     if is_port_open(ip, port):
         result = f"Server found at {ip}:{port}"
         result_label.config(text=result, foreground="#388e3c")
@@ -66,6 +72,7 @@ def scan_range():
         return
     start_ip = start_ip_entry.get().strip()
     end_ip = end_ip_entry.get().strip()
+    
     global found_servers
     found_servers = []  # Reset before each scan
     try:
@@ -82,11 +89,14 @@ def scan_range():
         log_box.see(tk.END)
         log_box.config(state=tk.DISABLED)
         return
-    result_label.config(text="Scanning range...", foreground="#1976d2")
+    
+    total_ips = int(end) - int(start) + 1
+    result_label.config(text=f"Scanning range... ({total_ips} IPs)", foreground="#1976d2")
     log_box.config(state=tk.NORMAL)
-    log_box.insert(tk.END, f"\n[~] Scanning {start} to {end} on port {port}...\n")
+    log_box.insert(tk.END, f"\n[~] Scanning {start} to {end} on port {port} ({total_ips} IPs)...\n")
     log_box.see(tk.END)
     log_box.config(state=tk.DISABLED)
+    
     scan_running = True
     scan_button.config(state=tk.DISABLED)
     stop_button.config(state=tk.NORMAL)
@@ -102,27 +112,68 @@ def stop_scan():
 def scan_range_thread(start, end, port):
     global found_servers, scan_running
     found_servers = []
-    for i in range(int(start), int(end) + 1):
-        if not scan_running:
-            break
-        ip = str(ipaddress.IPv4Address(i))
-        if is_port_open(ip, port):
-            msg = f"[+] Server found: {ip}:{port}\n"
-            found_servers.append(f"{ip}:{port}")
-        else:
-            msg = f"[ ] No server: {ip}:{port}\n"
-        log_box.config(state=tk.NORMAL)
-        log_box.insert(tk.END, msg)
-        log_box.see(tk.END)
-        log_box.config(state=tk.DISABLED)
-    summary = f"[✓] Scan complete. {len(found_servers)} server(s) found.\n" if scan_running else f"[!] Scan stopped. {len(found_servers)} server(s) found.\n"
-    result_label.config(text=summary, foreground="#388e3c" if found_servers else "#d32f2f")
+    start_time = time.time()
+    checked_count = 0
+    total_ips = int(end) - int(start) + 1
+    
+    # Create list of IPs to scan
+    ips_to_scan = [str(ipaddress.IPv4Address(i)) for i in range(int(start), int(end) + 1)]
+    
+    # Use ThreadPoolExecutor for concurrent scanning
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        future_to_ip = {executor.submit(is_port_open, ip, port): ip for ip in ips_to_scan}
+        
+        # Process completed tasks
+        for future in as_completed(future_to_ip):
+            if not scan_running:
+                break
+                
+            ip = future_to_ip[future]
+            checked_count += 1
+            
+            try:
+                is_open = future.result()
+                if is_open:
+                    msg = f"[+] Server found: {ip}:{port}\n"
+                    found_servers.append(f"{ip}:{port}")
+                    
+                    # Log found servers immediately
+                    log_box.config(state=tk.NORMAL)
+                    log_box.insert(tk.END, msg)
+                    log_box.see(tk.END)
+                    log_box.config(state=tk.DISABLED)
+                
+                # Update progress every 10 IPs or when server found
+                if checked_count % 10 == 0 or is_open:
+                    progress = (checked_count / total_ips) * 100
+                    elapsed = time.time() - start_time
+                    rate = checked_count / elapsed if elapsed > 0 else 0
+                    status_msg = f"Progress: {progress:.1f}% ({checked_count}/{total_ips}) - {rate:.1f} IPs/sec"
+                    result_label.config(text=status_msg, foreground="#1976d2")
+                
+            except Exception as e:
+                log_box.config(state=tk.NORMAL)
+                log_box.insert(tk.END, f"[!] Error checking {ip}: {e}\n")
+                log_box.see(tk.END)
+                log_box.config(state=tk.DISABLED)
+    
+    # Final summary
+    elapsed_time = time.time() - start_time
+    if scan_running:
+        summary = f"[✓] Scan complete in {elapsed_time:.1f}s. {len(found_servers)} server(s) found.\n"
+        result_label.config(text=summary, foreground="#388e3c" if found_servers else "#d32f2f")
+    else:
+        summary = f"[!] Scan stopped after {elapsed_time:.1f}s. {len(found_servers)} server(s) found.\n"
+        result_label.config(text=summary, foreground="#ffa000")
+    
     log_box.config(state=tk.NORMAL)
     log_box.insert(tk.END, summary)
     if found_servers:
         log_box.insert(tk.END, "[~] Found servers:\n" + "\n".join(found_servers) + "\n")
     log_box.see(tk.END)
     log_box.config(state=tk.DISABLED)
+    
     scan_running = False
     stop_button.config(state=tk.DISABLED)
     scan_button.config(state=tk.NORMAL)
@@ -171,8 +222,8 @@ main_frame = ttk.Frame(root, padding=8, style='TFrame')
 main_frame.pack(fill='both', expand=True)
 
 # Title
-title_label = ttk.Label(main_frame, text="Warcraft Server Scanner", style='Header.TLabel')
-title_label.grid(row=0, column=0, columnspan=4, pady=(8, 8), sticky='ew')
+# title_label = ttk.Label(main_frame, text="Server Scanner", style='Header.TLabel')
+# title_label.grid(row=0, column=0, columnspan=4, pady=(8, 8), sticky='ew')
 
 # Range Scan Section
 top_pad = {'padx': 2, 'pady': 2}
@@ -185,14 +236,14 @@ start_ip_label = ttk.Label(range_frame, text="Start IP:")
 start_ip_label.grid(row=0, column=0, sticky='e', **top_pad)
 start_ip_entry = ttk.Entry(range_frame, width=20)
 start_ip_entry.grid(row=0, column=1, sticky='w', **top_pad)
-start_ip_entry.insert(0, "192.168.145.100")
+start_ip_entry.insert(0, "192.168.106.1")
 ToolTip(start_ip_entry, "First IP in the scan range")
 
 end_ip_label = ttk.Label(range_frame, text="End IP:")
 end_ip_label.grid(row=0, column=2, sticky='e', **top_pad)
 end_ip_entry = ttk.Entry(range_frame, width=20)
 end_ip_entry.grid(row=0, column=3, sticky='w', **top_pad)
-end_ip_entry.insert(0, "192.168.145.150")
+end_ip_entry.insert(0, "192.168.148.255")
 ToolTip(end_ip_entry, "Last IP in the scan range")
 
 range_button = ttk.Button(range_frame, text="Scan Range", command=scan_range)
@@ -211,7 +262,7 @@ single_frame.columnconfigure(1, weight=1)
 ip_label = ttk.Label(single_frame, text="IP Address:")
 ip_label.grid(row=0, column=0, sticky='e', **top_pad)
 ip_entry = ttk.Entry(single_frame, width=20)
-ip_entry.grid(row=0, column=1, sticky='w', **top_pad)
+ip_entry.grid(row=0, column=1, sticky='ew', **top_pad)
 ip_entry.insert(0, "192.168.141.139")
 ToolTip(ip_entry, "IP address to check")
 
